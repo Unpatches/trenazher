@@ -171,10 +171,26 @@
       background: var(--paper);
     }
     .bank-actions p { color: var(--muted); }
+    .bank-actions + .bank-actions { margin-top: .55rem; }
 
     .quiz-card { padding: clamp(.95rem, 3.2vw, 2rem); }
     .quiz-status { display: flex; align-items: center; gap: .65rem 1rem; flex-wrap: wrap; color: var(--muted); }
     .quiz-status p { font-weight: 650; min-width: 8rem; }
+    .question-nav { margin-block: .85rem 1rem; }
+    .question-numbers, .question-controls { display: flex; flex-wrap: wrap; gap: .35rem; }
+    .question-numbers button {
+      position: relative; min-width: 2.5rem; min-height: 2.5rem; padding: .3rem;
+      border: 1px solid var(--line); border-radius: .4rem; background: var(--paper); color: var(--ink);
+    }
+    .question-numbers button:hover { border-color: var(--accent); }
+    .question-numbers button[aria-current] { border: 2px solid var(--accent); background: var(--tint); font-weight: 700; }
+    .question-numbers button.answered::after {
+      content: "✓"; position: absolute; top: .05rem; right: .12rem; font-size: .65rem; color: #17613c;
+    }
+    .question-controls { margin-top: .5rem; align-items: center; }
+    .question-controls button { justify-content: center; }
+    .question-controls button:disabled { opacity: .5; cursor: default; }
+    .answered-count { margin-inline-start: auto; font-size: .875rem; color: var(--muted); }
     progress { flex: 1 1 8rem; width: 100%; height: .55rem; border: 0; border-radius: 1rem; overflow: hidden; background: #e0e8f7; }
     progress::-webkit-progress-bar { background: #e0e8f7; }
     progress::-webkit-progress-value { background: #4369d6; }
@@ -6803,11 +6819,18 @@
         </div>
         ${groups}
         ${extended ? "" : `<div class="bank-actions">
-          <p>В тесте ${testSize} случайных вопросов</p>
-          <button type="button" class="primary" id="test-button">Пройти тест</button>
+          <p id="short-test-label">В тесте ${testSize} случайных вопросов</p>
+          <button type="button" class="primary" id="test-button" aria-describedby="short-test-label">Пройти тест</button>
+        </div>
+        <div class="bank-actions">
+          <p id="all-test-label">Все вопросы</p>
+          <button type="button" class="primary" id="all-test-button" aria-describedby="all-test-label">Пройти тест</button>
         </div>`}`, false, focus);
       page.querySelector("#test-button")?.addEventListener("click", () => {
         window.location.hash = `${subject.slug}/test`;
+      });
+      page.querySelector("#all-test-button")?.addEventListener("click", () => {
+        window.location.hash = `${subject.slug}/test-all`;
       });
     }
 
@@ -6879,18 +6902,22 @@
       };
     }
 
-    function startTest(subject) {
-      const questions = [];
-      const usedIds = new Set();
-      for (const question of sample(subject.questions, subject.questions.length)) {
-        const exerciseId = question.variantOf ?? question.id;
-        if (usedIds.has(exerciseId)) continue;
-        usedIds.add(exerciseId);
-        questions.push(question);
-        if (questions.length === testSize) break;
+    function startTest(subject, allQuestions = false) {
+      let questions = sample(subject.questions, subject.questions.length);
+      if (!allQuestions) {
+        const usedIds = new Set();
+        questions = questions.filter(question => {
+          const exerciseId = question.variantOf ?? question.id;
+          if (usedIds.has(exerciseId)) return false;
+          usedIds.add(exerciseId);
+          return true;
+        }).slice(0, testSize);
       }
-
-      test = { subject, questions, results: [] };
+      const entries = questions.map(source => {
+        const shuffle = usesPlacement(source) || (subject.shuffleChoices && source.format === "choice");
+        return { question: shuffle ? shuffleQuestionOptions(source) : source, draft: null, result: null };
+      });
+      test = { subject, allQuestions, entries, index: 0 };
       showQuestion();
     }
 
@@ -6898,7 +6925,7 @@
       return question.format === "match" || question.format === "order";
     }
 
-    function formMarkup(question) {
+    function formMarkup(question, draft) {
       if (usesPlacement(question)) {
         const rows = question.correct.map((_, index) => `
           <div class="match-row" data-slot="${index}">
@@ -6943,7 +6970,7 @@
           <div class="option-list">
             ${question.options.map((option, index) => `
               <label class="option">
-                <input type="radio" name="option" value="${index}" required>
+                <input type="radio" name="option" value="${index}"${draft?.selectedIndex === index ? " checked" : ""} required>
                 <span>${question.optionLabels?.[index] ?? letters[index]}. ${option}</span>
               </label>`).join("")}
           </div>
@@ -6956,13 +6983,14 @@
         calc: "Ход решения и ответ",
         text: "Ваш ответ"
       };
+      const responseMarkup = (draft?.response ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;");
       return `${options}
         <label class="field-label" for="response">${question.responseLabel ?? labels[question.format]}</label>
         <textarea id="response" name="response" rows="${rows}"
-          ${isCode ? 'class="code-input" spellcheck="false"' : ""} required></textarea>`;
+          ${isCode ? 'class="code-input" spellcheck="false"' : ""} required>\n${responseMarkup}</textarea>`;
     }
 
-    function bindPlacement(form) {
+    function bindPlacement(form, initialPlacements, locked = false) {
       const board = form.querySelector(".board");
       const slots = Array.from(board.querySelectorAll("[data-slot]"));
       const placeholders = slots.map(slot => slot.querySelector(".drop-placeholder"));
@@ -6970,7 +6998,7 @@
       const tray = board.querySelector("[data-tray]");
       const emptyTray = board.querySelector("#empty-tray");
       const status = board.querySelector("#placement-status");
-      const values = slots.map(() => null);
+      const values = slots.map((_, index) => initialPlacements?.[index] ?? null);
       let selected = null;
       let drag = null;
       let ignoreClick = false;
@@ -7009,8 +7037,13 @@
         chips[index].focus({ preventScroll: true });
       }
 
+      updateBoard();
+      if (locked) {
+        for (const button of board.querySelectorAll("button")) button.disabled = true;
+        return { values, cancelDrag };
+      }
+
       board.addEventListener("click", event => {
-        if (form.dataset.answered === "true") return;
         if (ignoreClick && event.detail !== 0) {
           ignoreClick = false;
           return;
@@ -7115,67 +7148,97 @@
       return { values, cancelDrag };
     }
 
-    function showQuestion() {
-      const index = test.results.length;
-      const source = test.questions[index];
-      const shouldShuffle = usesPlacement(source) || (test.subject.shuffleChoices && source.format === "choice");
-      const question = shouldShuffle ? shuffleQuestionOptions(source) : source;
+    function readDraft(form) {
+      const selected = form.querySelector('input[name="option"]:checked');
+      return {
+        selectedIndex: selected ? Number(selected.value) : -1,
+        response: form.elements.response?.value ?? "",
+        placements: placement ? [...placement.values] : null
+      };
+    }
+
+    function goToQuestion(index) {
+      if (index === test.index || index < 0 || index >= test.entries.length) return;
+      const current = test.entries[test.index];
+      if (!current.result) current.draft = readDraft(page.querySelector("#answer-form"));
+      test.index = index;
+      showQuestion();
+    }
+
+    function showQuestion(focusFeedback = false) {
+      const { entries, index } = test;
+      const { question, draft, result } = entries[index];
+      const total = entries.length;
+      const answered = entries.filter(entry => entry.result).length;
+      const numbers = entries.map((entry, i) => {
+        const status = entry.result ? "ответ принят" : "без ответа";
+        return `<button type="button" data-index="${i}" aria-label="Вопрос ${i + 1}, ${status}"
+          ${i === index ? 'aria-current="step"' : ""} ${entry.result ? 'class="answered"' : ""}>${i + 1}</button>`;
+      }).join("");
       showView(`
         <section class="quiz-card">
           <p class="source-id"><a href="#${test.subject.slug}">${test.subject.title}</a></p>
           <div class="quiz-status">
-            <p>Вопрос ${index + 1} из ${testSize}</p>
-            <progress value="${index}" max="${testSize}" aria-label="Ход теста"></progress>
+            <p>Вопрос ${index + 1} из ${total}</p>
+            <progress value="${answered}" max="${total}" aria-label="Количество принятых ответов"></progress>
           </div>
+          <nav class="question-nav" aria-label="Переход по вопросам">
+            <div class="question-numbers">${numbers}</div>
+            <div class="question-controls">
+              <button type="button" class="secondary" id="previous-question" ${index === 0 ? "disabled" : ""}>Назад</button>
+              <button type="button" class="secondary" id="forward-question" ${index === total - 1 ? "disabled" : ""}>Вперёд</button>
+              <span class="answered-count">Отвечено ${answered} из ${total}</span>
+            </div>
+          </nav>
           <div class="quiz-heading">
             <p class="source-id">${question.id} · ${formats[question.format]}</p>
             <h1 tabindex="-1">${question.prompt}</h1>
             ${questionFigure(question)}
           </div>
           <form id="answer-form" novalidate>
-            ${formMarkup(question)}
-            <div class="actions"><button class="primary" type="submit">Ответить</button></div>
+            ${formMarkup(question, draft)}
+            <div class="actions" ${result ? "hidden" : ""}><button class="primary" type="submit">Ответить</button></div>
           </form>
           <div id="feedback"></div>
-        </section>`, true);
+        </section>`, true, !focusFeedback);
 
-      const form = document.querySelector("#answer-form");
-      if (usesPlacement(question)) placement = bindPlacement(form);
+      page.querySelector(".question-numbers").addEventListener("click", event => {
+        const button = event.target.closest("button[data-index]");
+        if (button) goToQuestion(Number(button.dataset.index));
+      });
+      page.querySelector("#previous-question").addEventListener("click", () => goToQuestion(index - 1));
+      page.querySelector("#forward-question").addEventListener("click", () => goToQuestion(index + 1));
+      const form = page.querySelector("#answer-form");
+      if (usesPlacement(question)) placement = bindPlacement(form, draft?.placements, Boolean(result));
+      if (result) {
+        for (const field of form.querySelectorAll("input, textarea, button")) field.disabled = true;
+        showFeedback(question, result, draft.selectedIndex, answered === total, focusFeedback);
+      }
 
       form.addEventListener("submit", event => {
         event.preventDefault();
-        if (form.dataset.answered === "true") return;
+        if (entries[index].result) return;
 
-        let correct;
-        let complete;
-        const selected = form.querySelector('input[name="option"]:checked');
-        const selectedIndex = selected ? Number(selected.value) : null;
-        if (placement) {
-          complete = !placement.values.includes(null);
-          correct = isCorrectPlacement(question, placement.values);
+        const answer = readDraft(form);
+        let complete, correct;
+        if (answer.placements) {
+          complete = !answer.placements.includes(null);
+          correct = isCorrectPlacement(question, answer.placements);
         } else {
-          const hasResponse = Boolean(form.elements.response.value.trim());
-          complete = hasResponse && (question.format !== "choice" || selectedIndex !== null);
-          if (!complete) {
-            correct = false;
-          } else {
-            correct = selectedIndex !== null ? (question.accepted ?? [question.correct]).includes(selectedIndex) : null;
-          }
+          const isChoice = question.format === "choice";
+          complete = Boolean(answer.response.trim()) && (!isChoice || answer.selectedIndex >= 0);
+          correct = false;
+          if (complete) correct = isChoice ? (question.accepted ?? [question.correct]).includes(answer.selectedIndex) : null;
         }
-
-        placement?.cancelDrag();
-        form.dataset.answered = "true";
-        form.querySelector(".actions").hidden = true;
-        for (const field of form.querySelectorAll("input, textarea, button")) field.disabled = true;
-        test.results.push(correct);
-        page.querySelector("progress").value = test.results.length;
-        showFeedback(question, correct, complete, selectedIndex);
+        entries[index].draft = answer;
+        entries[index].result = { correct, complete };
+        showQuestion(true);
       });
     }
 
-    function showFeedback(question, correct, complete, selectedIndex) {
+    function showFeedback(question, { correct, complete }, selectedIndex, finished, focus) {
       const feedback = document.querySelector("#feedback");
-      const wrongChoiceNote = question.optionExplanations && selectedIndex !== null
+      const wrongChoiceNote = question.optionExplanations && selectedIndex >= 0
         && !(question.accepted ?? [question.correct]).includes(selectedIndex)
         ? question.optionExplanations[selectedIndex] : "";
       let title = "Пример правильного ответа";
@@ -7187,7 +7250,6 @@
         title = correct ? "Верно" : "Неверно";
       }
       const tone = correct === null ? "model" : correct ? "right" : "wrong";
-      const last = test.results.length === testSize;
       feedback.innerHTML = `
         <section class="feedback" data-result="${tone}" tabindex="-1" aria-labelledby="feedback-title">
           <h2 id="feedback-title">${title}</h2>
@@ -7196,31 +7258,41 @@
           ${correct && usesPlacement(question) ? "" : answerMarkup(question, true)}
           <div class="actions">
             <button type="button" class="primary" id="next-question">
-              ${last ? "Завершить тест" : "Следующий вопрос"}
+              ${finished ? "Завершить тест" : "Следующий вопрос"}
             </button>
           </div>
         </section>`;
-      feedback.querySelector("section").focus();
-      feedback.querySelector("#next-question").addEventListener("click", last ? showSummary : showQuestion);
+      if (focus) feedback.querySelector("section").focus();
+      feedback.querySelector("#next-question").addEventListener("click", () => {
+        if (finished) return showSummary();
+        let next = test.entries.findIndex((entry, i) => i > test.index && !entry.result);
+        if (next < 0) next = test.entries.findIndex(entry => !entry.result);
+        goToQuestion(next);
+      });
     }
 
     function showSummary() {
-      const checked = test.results.filter(result => result !== null);
+      const checked = test.entries.map(entry => entry.result.correct).filter(correct => correct !== null);
       const correct = checked.filter(Boolean).length;
       showView(`
         <section class="quiz-card result-summary">
           <div class="intro">
             <h1 tabindex="-1">Тест завершён</h1>
             <p>${test.subject.title}</p>
-            <p>Вы ответили на все ${testSize} вопросов.</p>
+            <p>Вы ответили на все вопросы (${test.entries.length} из ${test.entries.length}).</p>
             ${checked.length ? `<p>Верных ответов — <strong>${correct} из ${checked.length}</strong> проверенных.</p>` : ""}
           </div>
           <div class="summary-actions">
             <button type="button" class="primary" id="restart">Пройти ещё раз</button>
+            <button type="button" class="secondary" id="review">Посмотреть ответы</button>
             <a class="secondary" href="#${test.subject.slug}">К вопросам</a>
           </div>
         </section>`, true);
-      document.querySelector("#restart").addEventListener("click", () => startTest(test.subject));
+      page.querySelector("#restart").addEventListener("click", () => startTest(test.subject, test.allQuestions));
+      page.querySelector("#review").addEventListener("click", () => {
+        test.index = 0;
+        showQuestion();
+      });
     }
 
     function showRoute(focus = true) {
@@ -7235,8 +7307,8 @@
         return;
       }
       homeLink.removeAttribute("aria-current");
-      if (!extended && view === "test") {
-        startTest(subject);
+      if (!extended && (view === "test" || view === "test-all")) {
+        startTest(subject, view === "test-all");
       } else {
         test = null;
         showBank(subject, focus, extended);
